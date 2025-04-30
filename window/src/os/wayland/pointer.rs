@@ -1,10 +1,8 @@
 use std::cell::RefCell;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 use config::ConfigHandle;
 use smithay_client_toolkit::compositor::SurfaceData;
-use smithay_client_toolkit::reexports::csd_frame::{DecorationsFrame, FrameClick};
 use smithay_client_toolkit::seat::pointer::{
     PointerData, PointerDataExt, PointerEvent, PointerEventKind, PointerHandler,
 };
@@ -15,7 +13,6 @@ use wayland_client::{Connection, Proxy, QueueHandle};
 use wezterm_input_types::{MousePress, DEFAULT_SCROLL_LINES_PER_TICK};
 
 use crate::scroll::ScrollAccumulator;
-use crate::wayland::SurfaceUserData;
 
 use super::drag_and_drop::DragAndDropSession;
 use super::state::WaylandState;
@@ -38,9 +35,19 @@ impl PointerHandler for WaylandState {
 
         for evt in events {
             if let PointerEventKind::Enter { .. } = &evt.kind {
-                let surface_id = evt.surface.id();
+                let (surface_id, subsurface_id) = if let Some(parent_surface) = evt
+                    .surface
+                    .data::<SurfaceData>()
+                    .and_then(|data| data.parent_surface())
+                {
+                    (parent_surface.id(), Some(evt.surface.id()))
+                } else {
+                    (evt.surface.id(), None)
+                };
+
                 self.active_surface_id = RefCell::new(Some(surface_id.clone()));
                 pstate.active_surface_id = Some(surface_id);
+                self.active_subsurface_id = RefCell::new(subsurface_id);
             }
             if let Some(serial) = event_serial(&evt) {
                 *self.last_serial.borrow_mut() = serial;
@@ -51,7 +58,11 @@ impl PointerHandler for WaylandState {
                 .get(&self.active_surface_id.borrow().as_ref().unwrap())
             {
                 let mut pending = pending.lock().unwrap();
-                if pending.queue(evt) {
+                if pending.queue(
+                    evt,
+                    *self.last_serial.borrow(),
+                    self.active_subsurface_id.borrow().as_ref().cloned(),
+                ) {
                     WaylandConnection::with_window_inner(pending.window_id, move |inner| {
                         inner.dispatch_pending_mouse();
                         Ok(())
@@ -59,7 +70,6 @@ impl PointerHandler for WaylandState {
                 }
             }
         }
-        self.pointer_window_frame(pointer, events);
     }
 }
 
@@ -101,6 +111,8 @@ pub struct PendingMouse {
     scroll: ScrollAccumulator,
     /// This window's configuration, used to scale scroll deltas.
     pub(super) config: ConfigHandle,
+    active_subsurface: Option<ObjectId>,
+    last_serial: u32,
     in_window: bool,
 }
 
@@ -112,11 +124,20 @@ impl PendingMouse {
             scroll: ScrollAccumulator::default(),
             surface_coords: None,
             config,
+            active_subsurface: None,
+            last_serial: 0,
             in_window: false,
         }))
     }
 
-    pub(super) fn queue(&mut self, evt: &PointerEvent) -> bool {
+    pub(super) fn queue(
+        &mut self,
+        evt: &PointerEvent,
+        last_serial: u32,
+        subsurface: Option<ObjectId>,
+    ) -> bool {
+        self.active_subsurface = subsurface;
+        self.last_serial = last_serial;
         match evt.kind {
             PointerEventKind::Enter { .. } => {
                 self.in_window = true;
@@ -215,6 +236,14 @@ impl PendingMouse {
         pending.lock().unwrap().scroll.take()
     }
 
+    pub(super) fn active_subsurface(pending: &Arc<Mutex<Self>>) -> Option<ObjectId> {
+        pending.lock().unwrap().active_subsurface.take()
+    }
+
+    pub(super) fn last_serial(pending: &Arc<Mutex<Self>>) -> u32 {
+        pending.lock().unwrap().last_serial
+    }
+
     pub(super) fn in_window(pending: &Arc<Mutex<Self>>) -> bool {
         pending.lock().unwrap().in_window
     }
@@ -228,68 +257,4 @@ fn event_serial(event: &PointerEvent) -> Option<u32> {
         PointerEventKind::Release { serial, .. } => serial,
         _ => return None,
     })
-}
-
-impl WaylandState {
-    fn pointer_window_frame(&mut self, pointer: &WlPointer, events: &[PointerEvent]) {
-        let windows = self.windows.borrow();
-
-        for evt in events {
-            let surface = &evt.surface;
-            if surface.id() == self.active_surface_id.borrow().as_ref().unwrap().clone() {
-                let (x, y) = evt.position;
-                let parent_surface = match evt.surface.data::<SurfaceData>() {
-                    Some(data) => match data.parent_surface() {
-                        Some(sd) => sd,
-                        None => continue,
-                    },
-                    None => continue,
-                };
-
-                let wid = SurfaceUserData::from_wl(parent_surface).window_id;
-                let mut inner = windows.get(&wid).unwrap().borrow_mut();
-
-                match evt.kind {
-                    PointerEventKind::Enter { .. } => {
-                        inner.window_frame.click_point_moved(
-                            Duration::ZERO,
-                            &evt.surface.id(),
-                            x,
-                            y,
-                        );
-                    }
-                    PointerEventKind::Leave { .. } => {
-                        inner.window_frame.click_point_left();
-                    }
-                    PointerEventKind::Motion { .. } => {
-                        inner.window_frame.click_point_moved(
-                            Duration::ZERO,
-                            &evt.surface.id(),
-                            x,
-                            y,
-                        );
-                    }
-                    PointerEventKind::Press { button, serial, .. }
-                    | PointerEventKind::Release { button, serial, .. } => {
-                        let pressed = if matches!(evt.kind, PointerEventKind::Press { .. }) {
-                            true
-                        } else {
-                            false
-                        };
-                        let click = match button {
-                            0x110 => FrameClick::Normal,
-                            0x111 => FrameClick::Alternate,
-                            _ => continue,
-                        };
-                        if let Some(action) =
-                            inner.window_frame.on_click(Duration::ZERO, click, pressed)
-                        {
-                            inner.frame_action(pointer, serial, action);
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-    }
 }
